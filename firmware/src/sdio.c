@@ -1,24 +1,29 @@
+#include <gd32f3x0.h>
 #include <fpga.h>
 #include <config.h>
 #include <leds.h>
 #include <sdio.h>
 #include <statuscode.h>
+#include <string.h>
 
 void jump_bootloader_sdio_handler();
 extern int firmware_version;
 
-void sdio_handler()
+enum STATUSCODE sdio_handler()
 {
 	leds_set_pattern_delayed(&lp_toolbox, 3000);
 
 	while (1)
 	{
-		fpga_pre_recv();
+		if (fpga_pre_recv() != 0)
+			return ERR_FPGA_STATUS_FAIL;
 
 		uint8_t buffer[512];
 		fpga_select_active_buffer(FPGA_BUFFER_CMD_DATA);
 		fpga_read_buffer(buffer, sizeof(buffer));
 		fpga_post_recv();
+		if (fpga_has_comm_error())
+			return ERR_FPGA_STATUS_FAIL;
 
 		sdio_req_t *req = (sdio_req_t*)buffer;
 		switch (req->cmd)
@@ -29,10 +34,17 @@ void sdio_handler()
 				if (config_load(&cfg) == OK_CONFIG)
 				{
 					cfg.reflash = 1;
-					config_save(&cfg);
+					if (config_save(&cfg) != OK_CONFIG)
+					{
+						// Do not enter DFU without persisting the reflash flag;
+						// subsequent DFU PING will receive ERROR_UNIMPLEMENTED.
+						leds_set_pattern(&lp_err_firmware);
+						break;
+					}
 				}
+				nvic_irq_disable(TIMER13_IRQn);
 				jump_bootloader_sdio_handler();
-				return;
+				return OK;
 			}
 
 			case FW_GET_VER:
@@ -48,7 +60,7 @@ void sdio_handler()
 			}
 
 			case FW_DEEP_SLEEP:
-				return;
+				return OK;
 
 			case FW_GET_TRAIN_DATA:
 			{
@@ -66,15 +78,15 @@ void sdio_handler()
 
 			case FW_SET_TRAIN_DATA:
 			{
+				uint32_t magic = req->train_data.magic;
+				config_t cfg;
+				memcpy(&cfg, &req->train_data.cfg, sizeof(cfg));
+
 				sdio_resp_t *resp = (sdio_resp_t *)buffer;
 				resp->cmd = (uint8_t)~FW_SET_TRAIN_DATA;
 
-				if (req->train_data.magic == TRAIN_DATA_SET_MAGIC)
-				{
-					config_t cfg = req->train_data.cfg;
-					config_save(&cfg);
+				if (magic == TRAIN_DATA_SET_MAGIC && cfg.count <= 32U && config_save(&cfg) == OK_CONFIG)
 					resp->train_data_ack = 0xA11600D;
-				}
 				else
 					resp->train_data_ack = 0xBAD00001;
 
@@ -86,12 +98,12 @@ void sdio_handler()
 
 			case FW_RESET_TRAIN_DATA:
 			{
+				uint32_t magic = req->train_data.magic;
 				sdio_resp_t *resp = (sdio_resp_t *)buffer;
 				resp->cmd = (uint8_t)~FW_RESET_TRAIN_DATA;
 
-				if (req->train_data.magic == TRAIN_DATA_RESET_MAGIC)
+				if (magic == TRAIN_DATA_RESET_MAGIC && config_reset() == OK_CONFIG_RESET)
 				{
-					config_reset();
 					leds_set_pattern(&lp_config_reset);
 					leds_set_pattern_delayed(&lp_toolbox, 2000);
 					resp->train_data_ack = 0xA11600D;
@@ -124,8 +136,9 @@ void sdio_handler()
 				// Might be a DFU command with length 2, verify
 				if (buffer[2] == 0xA0)
 				{
+					uint32_t err = 0x50000000; // ERROR_UNIMPLEMENTED
 					buffer[0] = (uint8_t)~buffer[0];
-					*(uint32_t *)&buffer[1] = 0x50000000; // ERROR_UNIMPLEMENTED
+					memcpy(&buffer[1], &err, sizeof(err));
 					fpga_select_active_buffer(FPGA_BUFFER_CMD_DATA);
 					fpga_write_buffer(buffer, sizeof(buffer));
 					fpga_post_send();

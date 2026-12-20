@@ -14,6 +14,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <gd32f3x0.h>
 #include <bootloader.h>
 #include <delay.h>
 #include <leds.h>
@@ -40,9 +41,20 @@ void dbglog(char *fmt, ...)
 
 	if (g_usb)
 	{
-		int len = vsprintf((char *) g_usb->send_buffer, fmt, ap);
-		if (len)
-			g_usb->send_data(len);
+		char tmp[128];
+		int len = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+		if (len >= (int)sizeof(tmp))
+			len = (int)sizeof(tmp) - 1;
+		int off = 0;
+		while (off < len)
+		{
+			int chunk = len - off;
+			if (chunk > 63)
+				chunk = 63;
+			memcpy(g_usb->send_buffer, tmp + off, (size_t)chunk);
+			g_usb->send_data(chunk);
+			off += chunk;
+		}
 	}
 
 	va_end(ap);
@@ -113,7 +125,7 @@ void dbg_logger_new_config_and_save(glitch_cfg_t *new_cfg, int save_ret)
 void dbg_logger_glitch_result(glitch_cfg_t *new_cfg, uint8_t glitch_res, uint8_t mmc_flags, unsigned int datalen, uint8_t *data, uint8_t glitch_flags)
 {
 	dbglog("glitch info: [%d, %d, %d] {%d} %x %x ", new_cfg->offset, new_cfg->width, new_cfg->subcycle_delay, glitch_res, mmc_flags, glitch_flags);
-	for (int i = 0; i < datalen; ++i)
+	for (unsigned int i = 0; i < datalen; ++i)
 	{
 		dbglog("%02X", data[i]);
 	}
@@ -132,7 +144,7 @@ void dbg_logger_adc(uint32_t value)
 
 void dbg_logger_stats(uint32_t attempt, uint16_t offset, uint8_t width, uint8_t subcycle, uint8_t needs_reflash)
 {
-	dbglog("Attempt: %d, offset: %d, width: %d, subcycle: %d,  needs_reflash: %d\n", offset, width, subcycle, needs_reflash);
+	dbglog("Attempt: %d, offset: %d, width: %d, subcycle: %d, needs_reflash: %d\n", attempt, offset, width, subcycle, needs_reflash);
 }
 
 logger dbg_logger =
@@ -152,6 +164,11 @@ int wait_for_power_on(enum DEVICE_TYPE *pdt)
 {
 	enum DEVICE_TYPE device = detect_device_type();
 	*pdt = device;
+	if (fpga_has_comm_error())
+		return ERR_FPGA_STATUS_FAIL;
+	if (device == DEVICE_TYPE_UNKNOWN && adc_get_last_error() != 0)
+		return adc_get_last_error();
+
 	struct adc_param ap;
 
 	int ret = init_device_specific_adc(device, &ap);
@@ -167,7 +184,11 @@ int wait_for_power_on(enum DEVICE_TYPE *pdt)
 
 int reset_device_and_wait_for_power_on()
 {
-	enum DEVICE_TYPE  device = detect_device_type();
+	enum DEVICE_TYPE device = detect_device_type();
+	if (fpga_has_comm_error())
+		return ERR_FPGA_STATUS_FAIL;
+	if (device == DEVICE_TYPE_UNKNOWN && adc_get_last_error() != 0)
+		return adc_get_last_error();
 	fpga_reset_device(0);
 
 	struct adc_param ap;
@@ -194,7 +215,9 @@ void debug_main(struct bootloader_usb *usb)
 {
 	g_usb = usb;
 
+	SCB->CCR = SCB->CCR & ~(1 << 3); // no hardfault on UA
 	delay_init();
+	systick_irq_config();
 	clocks_init();
 	timer_global_init();
 	leds_set_pattern(&lp_usb);
@@ -247,7 +270,7 @@ void debug_main(struct bootloader_usb *usb)
 			{
 				dbglog("# Programming eMMC payload...\n");
 				enum STATUSCODE status = fpga_reset();
-				uint8_t cid[16];
+				uint8_t cid[16] = {0};
 				if (status == OK_FPGA_RESET)
 				{
 					enum DEVICE_TYPE dt;
@@ -262,7 +285,7 @@ void debug_main(struct bootloader_usb *usb)
 						leds_set_pattern(&lp_err_adc);
 				}
 				else
-					leds_set_pattern(&lp_err_adc);
+					leds_set_pattern(&lp_err_fpga);
 
 				dbg_logger_payload_flash_res_and_cid(status, cid);
 				if (status == ERR_UNKNOWN_DEVICE)
@@ -273,6 +296,7 @@ void debug_main(struct bootloader_usb *usb)
 			{
 				dbglog("# Diagnosing...\n");
 
+				glitch_reset_session_state();
 				enum STATUSCODE status = fpga_reset();
 				session_info_t si = {0};
 				if (status == OK_FPGA_RESET)
@@ -283,8 +307,28 @@ void debug_main(struct bootloader_usb *usb)
 					dbglog("# Please make sure console is powered on\n");
 				else if (status == OK_GLITCH_SUCCESS)
 				{
-					debug_led_blink_success();
-					dbglog("# Success!\n");
+					if (si.config_save_failed)
+					{
+						dbglog("# Glitch succeeded, config save FAILED (%08X)!\n", glitch_get_last_config_save_status());
+						leds_set_pattern(&lp_err_firmware);
+						leds_set_pattern_delayed(&lp_usb, 2000);
+					}
+					else if (si.config_save_skipped)
+					{
+						enum STATUSCODE skip_reason = glitch_get_last_config_save_status();
+						if (skip_reason == ERR_CONFIG_TABLE_FULL)
+							dbglog("# Glitch succeeded (table full, save skipped)\n");
+						else if (skip_reason != OK_CONFIG)
+							dbglog("# Glitch succeeded (save skipped: %08X)\n", skip_reason);
+						else
+							dbglog("# Glitch succeeded (save skipped)\n");
+						leds_set_pattern_delayed(&lp_usb, 2000);
+					}
+					else
+					{
+						debug_led_blink_success();
+						dbglog("# Success!\n");
+					}
 #if 0
 					fpga_enter_cmd_mode();
 					dbglog("# Wait for command...\n");
@@ -317,6 +361,7 @@ void debug_main(struct bootloader_usb *usb)
 			{
 				dbglog("# Diagnosing into SDIO handler...\n");
 
+				glitch_reset_session_state();
 				enum STATUSCODE status = fpga_reset();
 				session_info_t si = {0};
 				if (status == OK_FPGA_RESET)
@@ -327,11 +372,32 @@ void debug_main(struct bootloader_usb *usb)
 					dbglog("# Please make sure console is powered on\n");
 				else if (status == OK_GLITCH_SUCCESS)
 				{
-					debug_led_blink_success();
+					if (si.config_save_failed)
+						dbglog("# Warning: glitch succeeded, config save FAILED (%08X)!\n", glitch_get_last_config_save_status());
+					else if (si.config_save_skipped)
+					{
+						enum STATUSCODE skip_reason = glitch_get_last_config_save_status();
+						if (skip_reason == ERR_CONFIG_TABLE_FULL)
+							dbglog("# Notice: glitch succeeded (table full, skipped)\n");
+						else if (skip_reason != OK_CONFIG)
+							dbglog("# Notice: glitch succeeded (save skipped: %08X)\n", skip_reason);
+						else
+							dbglog("# Notice: glitch succeeded (save skipped)\n");
+					}
+					else
+						debug_led_blink_success();
 					dbglog("# Running SDIO handler!\n");
-					sdio_handler();
-					dbglog("Deep sleep received, SDIO handler done\n");
-					leds_set_pattern(&lp_usb);
+					enum STATUSCODE sdio_status = sdio_handler();
+					if (sdio_status == OK)
+					{
+						dbglog("Deep sleep received, SDIO handler done\n");
+						leds_set_pattern(&lp_usb);
+					}
+					else
+					{
+						dbglog("# SDIO handler error: %08X\n", sdio_status);
+						leds_set_pattern(&lp_err_fpga);
+					}
 				}
 				break;
 			}
@@ -355,34 +421,123 @@ void debug_main(struct bootloader_usb *usb)
 			case 'r':
 			{
 				dbglog("# Resetting to factory settings...\n");
-				dbglog("# Status: %08X\n", config_reset());
-				leds_set_pattern(&lp_config_reset);
+				enum STATUSCODE rst = config_reset();
+				dbglog("# Status: %08X\n", rst);
+				leds_set_pattern(rst == OK_CONFIG_RESET ? &lp_config_reset : &lp_err_firmware);
 				leds_set_pattern_delayed(&lp_usb, 2000);
 				break;
 			}
 			case 't':
 			{
 				dbglog("# Training...\n");
+				glitch_reset_session_state();
 				uint32_t status = fpga_reset();
 				if (status == OK_FPGA_RESET)
 				{
-					int trains_left = 50;
-					session_info_t si = {0};
+					const int target_steps = 50;
+					int trains_left = target_steps;
+					int steps_done = 0;
+					int save_ok = 0;
+					int save_skipped = 0;
+					int skip_table_full = 0;
+					int save_fail = 0;
+					int consecutive_save_fails = 0;
+					enum { SAVE_NONE = 0, SAVE_OK, SAVE_SKIPPED, SAVE_FAIL } last_save = SAVE_NONE;
+					enum STATUSCODE last_save_err = OK_CONFIG;
+					enum STATUSCODE last_skip_reason = OK_CONFIG;
+					const int max_consecutive_save_fails = 5;
 					do
 					{
+						session_info_t si = {0};
 						status = glitch(&dbg_logger, &si, true);
 						if (status == OK_GLITCH_SUCCESS)
 						{
-							trains_left--;
-							leds_override(100 , &lp_glitch_done);
-							dbglog("Train step successful; steps left: %d\n", trains_left);
+							if (si.config_save_failed)
+							{
+								enum STATUSCODE save_err = glitch_get_last_config_save_status();
+								if (save_err == OK_CONFIG)
+									save_err = ERR_FLASH_WRITE_FAIL;
+								last_save_err = save_err;
+								save_fail++;
+								consecutive_save_fails++;
+								last_save = SAVE_FAIL;
+								dbglog("Train glitched, config save FAILED (%08X, fails: %d)\n", save_err, save_fail);
+								if (consecutive_save_fails >= max_consecutive_save_fails)
+								{
+									status = last_save_err;
+									leds_set_pattern(&lp_err_firmware);
+									break;
+								}
+							}
+							else if (si.config_save_skipped)
+							{
+								enum STATUSCODE skip_reason = glitch_get_last_config_save_status();
+								last_skip_reason = skip_reason;
+								trains_left--;
+								steps_done++;
+								save_skipped++;
+								consecutive_save_fails = 0;
+								last_save = SAVE_SKIPPED;
+								if (skip_reason == ERR_CONFIG_TABLE_FULL)
+								{
+									skip_table_full++;
+									dbglog("Train glitched (table full, skipped); left: %d\n", trains_left);
+								}
+								else
+								{
+									dbglog("Train glitched (save skipped: %08X); left: %d\n", skip_reason, trains_left);
+								}
+							}
+							else
+							{
+								trains_left--;
+								steps_done++;
+								save_ok++;
+								consecutive_save_fails = 0;
+								last_save = SAVE_OK;
+								leds_override(100, &lp_glitch_done);
+								dbglog("Train step ok (saved); steps left: %d\n", trains_left);
+							}
 						}
 					} while (trains_left && status == OK_GLITCH_SUCCESS);
 
-					if (trains_left == 0)
+					const char *last_str = "NONE";
+					if (last_save == SAVE_OK)
+						last_str = "OK";
+					else if (last_save == SAVE_SKIPPED)
+						last_str = "SKIPPED";
+					else if (last_save == SAVE_FAIL)
+						last_str = "FAIL";
+
+					dbglog("# Summary: completed=%d/%d, saved=%d, skipped=%d\n",
+						steps_done, target_steps, save_ok, save_skipped);
+					if (save_fail > 0)
+						dbglog("# Save stats: save_failed=%d, last_err=%08X, last_save=%s\n",
+							save_fail, last_save_err, last_str);
+					else
+						dbglog("# Save stats: save_failed=0, last_save=%s\n", last_str);
+
+					if (trains_left == 0 && status == OK_GLITCH_SUCCESS && save_ok > 0 && last_save != SAVE_FAIL)
 					{
-						dbglog("# Success; all training attempts completed!\n");
+						dbglog("# Success; training completed (saved=%d, skipped=%d)\n", save_ok, save_skipped);
 					}
+					else if (trains_left == 0 && status == OK_GLITCH_SUCCESS && save_ok == 0 && save_skipped > 0)
+					{
+						if (skip_table_full == save_skipped)
+							dbglog("# Training finished with 0 saves (table full)\n");
+						else if (last_skip_reason != OK_CONFIG)
+							dbglog("# Training finished with 0 saves (skipped, last: %08X)\n", last_skip_reason);
+						else
+							dbglog("# Training finished with 0 saves (save skipped)\n");
+					}
+					else
+					{
+						dbglog("# Training ABORTED at %d/%d (status: %08X)\n", steps_done, target_steps, status);
+					}
+				}
+				else
+				{
+					dbglog("# Training ABORTED: FPGA reset failed (%08X)\n", status);
 				}
 				if (status == ERR_UNKNOWN_DEVICE)
 				{
@@ -394,11 +549,18 @@ void debug_main(struct bootloader_usb *usb)
 			{
 				config_t cfg;
 				uint32_t status = config_load(&cfg);
+				enum CONFIG_LOAD_SOURCE src = config_get_last_load_source();
 				dbglog("# Status: %08X\n", status);
+				if (src == CONFIG_SRC_V2)
+					dbglog("# Source: v2 (CRC-32 verified)\n");
+				else if (src == CONFIG_SRC_LEGACY_VALID)
+					dbglog("# Source: legacy v0.7.2 (no CRC until next save)\n");
+				else if (src == CONFIG_SRC_LEGACY_CORRUPT)
+					dbglog("# Source: legacy slot rejected (incomplete/corrupt)\n");
 				if (status == OK_CONFIG)
 				{
 					dbglog("# Config count: %d\n", cfg.count);
-					for (int i = 0; i < cfg.count; ++i)
+					for (uint32_t i = 0; i < cfg.count; ++i)
 						dbglog("# %02d: [%d, %d] %d\n", i, cfg.timings[i].offset, cfg.timings[i].width, cfg.timings[i].success);
 				}
 				break;
@@ -417,21 +579,41 @@ void debug_main(struct bootloader_usb *usb)
 						if (status == OK_FLASH_SUCCESS)
 							debug_led_blink_success();
 					}
-					dbglog("# Status: %08X\n", status);
+					else
+					{
+						if (status == ERR_UNKNOWN_DEVICE)
+							dbglog("# Please make sure console is powered on\n");
+						leds_set_pattern(&lp_err_adc);
+					}
 				}
 				else
 				{
-					dbglog("# Please make sure console is powered on\n");
-					leds_set_pattern(&lp_err_adc);
+					leds_set_pattern(&lp_err_fpga);
 				}
+				dbglog("# Status: %08X\n", status);
 				break;
 			}
 			case 'x':
 			{
-				SCB->VTOR = 0x8000000;
-				typedef  void  (*app_func) ();
-				app_func *application = (app_func *) (0x8000000 + 4);
-				(*application)(usb);
+				systick_irq_disable();
+				nvic_irq_disable((uint8_t)USBFS_IRQn);
+				nvic_irq_disable((uint8_t)USBFS_WKUP_IRQn);
+				leds_off();
+				fpga_power_off();
+				__disable_irq();
+				uint32_t bl_sp = *(volatile uint32_t *)0x08000000U;
+				uint32_t bl_entry = *(volatile uint32_t *)0x08000004U;
+				SCB->VTOR = 0x08000000U;
+				__DSB();
+				__ISB();
+				__asm volatile(
+					"msr msp, %0\n"
+					"cpsie i\n"
+					"bx %1\n"
+					:
+					: "r"(bl_sp), "r"(bl_entry)
+					: "memory"
+				);
 				break;
 			}
 			case 'h':

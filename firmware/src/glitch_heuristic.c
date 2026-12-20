@@ -7,6 +7,7 @@ void heuristic_add_result(glitch_heuristic_t *heuristic, enum GLITCH_RESULT_TYPE
 	{
 		case GLITCH_RESULT_FAIL_NO_EMMC_COMMS:
 			heuristic->no_comms_count++;
+			/* fallthrough */
 
 		case GLITCH_RESULT_FAIL_TIMEOUT:
 			heuristic->timeout_count++;
@@ -14,6 +15,11 @@ void heuristic_add_result(glitch_heuristic_t *heuristic, enum GLITCH_RESULT_TYPE
 
 		case GLITCH_RESULT_FAILED_MMC:
 			heuristic->block_read_count++;
+			break;
+
+		case GLITCH_RESULT_SUCCESS:
+		case GLITCH_RESULT_FAIL_FPGA:
+		default:
 			break;
 	}
 }
@@ -45,7 +51,7 @@ void heuristic_advice(glitch_heuristic_t *heuristic, bool *fatal_abort, bool *tr
 
 		// First 8 attempts subcycle increments, so total offset is slightly longer than baseline
 		// Next 8 attempts: use offset-1, i.e. slightly shorter than baseline
-		*offset_adjust = !*try_next_offset && heuristic->total_count == 16 ? -1 : 0;
+		*offset_adjust = !*try_next_offset && heuristic->total_count == 8 ? -1 : 0;
 
 		// Reset category counters
 		heuristic->no_comms_count = 0;

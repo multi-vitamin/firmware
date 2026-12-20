@@ -35,13 +35,17 @@
 #define MAX_GLITCH_WIDTH 85
 #define MIN_GLITCH_WIDTH 15
 #define START_GLITCH_WIDTH ((MAX_GLITCH_WIDTH + MIN_GLITCH_WIDTH) / 2)
+#ifndef GLITCH_TIMEOUT_DEFAULT
+#define GLITCH_TIMEOUT_DEFAULT 50
+#endif
+#define FPGA_GLITCH_WAIT_MAX_POLLS 200000U
 
 enum STATUSCODE glitch_prepare(logger *lgr, session_info_t *session_info, unsigned int *adc_goal);
 enum STATUSCODE glitch_reuse_offsets(logger *lgr, session_info_t *session_info, unsigned int adc_goal);
 enum STATUSCODE glitch_search_new_offset(logger *lgr, session_info_t *session_info, unsigned int adc_goal);
 
 enum GLITCH_RESULT_TYPE glitch_attempt(logger *lgr, session_info_t *session_info, glitch_cfg_t *glitch_cfg);
-enum STATUSCODE flash_payload_and_update_config(logger *lgr, session_info_t *session_info);
+enum STATUSCODE flash_payload_and_update_config(logger *lgr, session_info_t *session_info, bool force_reflash);
 
 int read_glitch_result(uint8_t *buf)
 {
@@ -58,8 +62,16 @@ int read_glitch_result(uint8_t *buf)
 	return 0;
 }
 
+static enum STATUSCODE g_last_config_save_status = OK_CONFIG;
+
+enum STATUSCODE glitch_get_last_config_save_status(void)
+{
+	return g_last_config_save_status;
+}
+
 enum STATUSCODE glitch(logger *lgr, session_info_t *session_info, bool is_training)
 {
+	g_last_config_save_status = OK_CONFIG;
 	lgr->start();
 	leds_set_pattern_delayed(is_training ? &lp_train_prepare : &lp_glitch_prepare, 300);
 	timer2_init();
@@ -76,10 +88,10 @@ enum STATUSCODE glitch(logger *lgr, session_info_t *session_info, bool is_traini
 
 		// Check if payload must be flashed
 		config_t cfg;
-		bool flash_payload = config_load(&cfg) != OK_CONFIG || cfg.reflash;
-		if (flash_payload)
+		bool needs_flash = config_load(&cfg) != OK_CONFIG || cfg.reflash;
+		if (needs_flash)
 		{
-			result = flash_payload_and_update_config(lgr, session_info);
+			result = flash_payload_and_update_config(lgr, session_info, cfg.reflash != 0);
 			if (result != OK_FLASH_SUCCESS)
 				break;
 		}
@@ -87,7 +99,7 @@ enum STATUSCODE glitch(logger *lgr, session_info_t *session_info, bool is_traini
 		lgr->glitching_started();
 		leds_set_pattern(is_training ? &lp_train_glitching : &lp_glitch_glitching);
 		result = glitch_reuse_offsets(lgr, session_info, adc_goal);
-		if (result != OK_GLITCH_SUCCESS)
+		if (result == ERR_GLITCH_TOO_MANY_ATTEMPTS)
 			result = glitch_search_new_offset(lgr, session_info, adc_goal);
 
 		break;
@@ -99,7 +111,12 @@ enum STATUSCODE glitch(logger *lgr, session_info_t *session_info, bool is_traini
 	switch (result)
 	{
 		case OK_GLITCH_SUCCESS:
-			leds_set_pattern(&lp_glitch_done);
+			if (is_training && session_info->config_save_failed)
+				leds_set_pattern(&lp_err_firmware);
+			else if (is_training && session_info->config_save_skipped)
+				leds_set_pattern(&lp_train_done);
+			else
+				leds_set_pattern(&lp_glitch_done);
 			break;
 		case ERR_GLITCH_NO_EMMC_COMM:
 			leds_set_pattern(&lp_err_emmc);
@@ -110,6 +127,13 @@ enum STATUSCODE glitch(logger *lgr, session_info_t *session_info, bool is_traini
 		case ERR_ADC_WAIT_TIMEOUT:
 		case ERR_UNKNOWN_DEVICE:
 			leds_set_pattern(&lp_err_adc);
+			break;
+		case ERR_FPGA_STATUS_FAIL:
+			leds_set_pattern(&lp_err_fpga);
+			break;
+		case ERR_FLASH_ERASE_FAIL:
+		case ERR_FLASH_WRITE_FAIL:
+			leds_set_pattern(&lp_err_firmware);
 			break;
 		default:
 			leds_set_pattern(&lp_err_unknown);
@@ -124,6 +148,10 @@ enum STATUSCODE glitch_prepare(logger *lgr, session_info_t *session_info, unsign
 	session_info->device_type = detect_device_type();
 	session_info->board_id = board_id_get();
 	session_info->fpga_type = fpga_read_type();
+	if (fpga_has_comm_error())
+		return ERR_FPGA_STATUS_FAIL;
+	if (session_info->device_type == DEVICE_TYPE_UNKNOWN && adc_get_last_error() != 0)
+		return (enum STATUSCODE)adc_get_last_error();
 
 	lgr->device_type(session_info->device_type);
 	struct adc_param adc_min_values = {0};
@@ -132,11 +160,14 @@ enum STATUSCODE glitch_prepare(logger *lgr, session_info_t *session_info, unsign
 	// Wait until console reaches state where we can begin to attempt glitching
 	*adc_goal = 0;
 	session_info->was_the_device_reset = 0;
-	int ret;
+	enum STATUSCODE ret;
+	int reset_retries = 0;
 	do
 	{
-		uint16_t adc_read;
-		ret = adc_wait_for_min_value(lgr, adc_min_values.glitch_threshold, &adc_read);
+		uint16_t adc_read = 0;
+		ret = (enum STATUSCODE)adc_wait_for_min_value(lgr, adc_min_values.glitch_threshold, &adc_read);
+		if (ret == ERR_FPGA_STATUS_FAIL)
+			return ret;
 
 		if (adc_read >= adc_min_values.glitch_threshold)
 		{
@@ -150,11 +181,14 @@ enum STATUSCODE glitch_prepare(logger *lgr, session_info_t *session_info, unsign
 		}
 
 		// Reset to retry. Perform longer reset every 2nd try.
-		fpga_reset_device(session_info->was_the_device_reset & 1);
-		session_info->was_the_device_reset++;
-	} while (!ret || session_info->was_the_device_reset < 5);
+		fpga_reset_device(reset_retries & 1);
+		if (fpga_has_comm_error())
+			return ERR_FPGA_STATUS_FAIL;
+		session_info->was_the_device_reset = 1;
+		reset_retries++;
+	} while (reset_retries < 5);
 
-	return ret;
+	return (ret != OK) ? ret : ERR_ADC_WAIT_TIMEOUT;
 }
 
 enum STATUSCODE glitch_reuse_offsets(logger *lgr, session_info_t *session_info, unsigned int adc_goal)
@@ -165,18 +199,18 @@ enum STATUSCODE glitch_reuse_offsets(logger *lgr, session_info_t *session_info, 
 	session_info->glitch_attempt = 0;
 
 	// Loop through known glitch configs that worked in the past
-	for (int i = 0; i < cfg.count && !fatal_abort; ++i)
+	for (uint32_t i = 0; i < cfg.count && !fatal_abort; ++i)
 	{
 		// Load stored config
 		glitch_cfg_t glitch_cfg;
 		glitch_cfg.offset = cfg.timings[i].offset;
 		glitch_cfg.width = cfg.timings[i].width;
 		glitch_cfg.subcycle_delay = 0;
-		glitch_cfg.timeout = 50;
+		glitch_cfg.timeout = GLITCH_TIMEOUT_DEFAULT;
 
 		// Allow each config to be rejected by the heuristic 3x before moving on
 		const unsigned int retries_per_config = 3;
-		for (int j = 0; !fatal_abort && j < retries_per_config; ++j)
+		for (unsigned int j = 0; !fatal_abort && j < retries_per_config; ++j)
 		{
 			// Initialize heuristic which will inform how to adjust pulse width
 			// and when to move on to next offset.
@@ -185,7 +219,9 @@ enum STATUSCODE glitch_reuse_offsets(logger *lgr, session_info_t *session_info, 
 			do
 			{
 				// Wait until device is ready to be glitched, reset if necessary.
-				if (adc_wait_eoc_read() < adc_goal)
+				uint16_t adc_val = 0;
+				ASSERTZERO(adc_wait_eoc_read_checked(&adc_val));
+				if (adc_val < adc_goal)
 				{
 					ASSERTZERO(adc_wait_for_min_value(lgr, adc_goal, 0));
 					session_info->adc_goal_reached_us = timer2_get_total();
@@ -195,21 +231,28 @@ enum STATUSCODE glitch_reuse_offsets(logger *lgr, session_info_t *session_info, 
 				enum GLITCH_RESULT_TYPE res = glitch_attempt(lgr, session_info, &glitch_cfg);
 				if (res == GLITCH_RESULT_SUCCESS)
 					return OK_GLITCH_SUCCESS;
+				if (res == GLITCH_RESULT_FAIL_FPGA)
+					return ERR_FPGA_STATUS_FAIL;
 
 				heuristic_add_result(&heuristic, res);
 
 				// Query heuristic for advice on how to continue
 				int width_adjust, offset_adjust;
 				heuristic_advice(&heuristic, &fatal_abort, &next_offset, &width_adjust, &offset_adjust);
-				glitch_cfg.width += width_adjust;
+				int new_width = (int)glitch_cfg.width + width_adjust;
+				if (new_width < MIN_GLITCH_WIDTH)
+					new_width = MIN_GLITCH_WIDTH;
+				else if (new_width > MAX_GLITCH_WIDTH)
+					new_width = MAX_GLITCH_WIDTH;
+				glitch_cfg.width = (uint8_t)new_width;
 				glitch_cfg.offset += offset_adjust;
 				glitch_cfg.subcycle_delay = (glitch_cfg.subcycle_delay + 1) & 3;
 			} while (!fatal_abort && !next_offset);
 		}
 	}
 
-	// Exhausted options
-	return ERR_GLITCH_TOO_MANY_ATTEMPTS;
+	// Exhausted options or eMMC communication failure
+	return fatal_abort ? ERR_GLITCH_NO_EMMC_COMM : ERR_GLITCH_TOO_MANY_ATTEMPTS;
 }
 
 enum STATUSCODE glitch_search_new_offset(logger *lgr, session_info_t *session_info, unsigned int adc_goal)
@@ -234,13 +277,13 @@ enum STATUSCODE glitch_search_new_offset(logger *lgr, session_info_t *session_in
 	glitch_cfg_t glitch_cfg;
 	glitch_cfg.width = START_GLITCH_WIDTH;
 	glitch_cfg.subcycle_delay = 0;
-	glitch_cfg.timeout = 50;
+	glitch_cfg.timeout = GLITCH_TIMEOUT_DEFAULT;
 
 	bool fatal_abort = false;
 	bool reflash = false;
 
 	const unsigned int max_glitch_attempts = 1200;
-	for (session_info->glitch_attempt = 0; !fatal_abort && session_info->glitch_attempt <= max_glitch_attempts; )
+	for (session_info->glitch_attempt = 0; !fatal_abort && session_info->glitch_attempt < max_glitch_attempts; )
 	{
 		glitch_cfg.offset = offsets[offset_idx];
 
@@ -251,17 +294,19 @@ enum STATUSCODE glitch_search_new_offset(logger *lgr, session_info_t *session_in
 		do
 		{
 			// Poor heuristic to determine whether to reflash payload to BOOT0..
-			reflash |= (session_info->glitch_attempt % 400) == 0;
-			if (reflash)
+			bool periodic_reflash = (session_info->glitch_attempt > 0) && ((session_info->glitch_attempt % 400) == 0);
+			if (reflash || periodic_reflash)
 			{
 				reflash = false;
-				enum STATUSCODE flash_result = flash_payload_and_update_config(lgr, session_info);
+				enum STATUSCODE flash_result = flash_payload_and_update_config(lgr, session_info, true);
 				if (flash_result != OK_FLASH_SUCCESS)
 					return flash_result;
 			}
 
 			// Wait until device is ready to be glitched, reset if necessary.
-			if (adc_wait_eoc_read() < adc_goal)
+			uint16_t adc_val = 0;
+			ASSERTZERO(adc_wait_eoc_read_checked(&adc_val));
+			if (adc_val < adc_goal)
 			{
 				ASSERTZERO(adc_wait_for_min_value(lgr, session_info->device_type == DEVICE_TYPE_LITE ? adc_goal : adc_goal - 100, 0));
 				session_info->adc_goal_reached_us = timer2_get_total();
@@ -271,6 +316,8 @@ enum STATUSCODE glitch_search_new_offset(logger *lgr, session_info_t *session_in
 			enum GLITCH_RESULT_TYPE res = glitch_attempt(lgr, session_info, &glitch_cfg);
 			if (res == GLITCH_RESULT_SUCCESS)
 				return OK_GLITCH_SUCCESS;
+			if (res == GLITCH_RESULT_FAIL_FPGA)
+				return ERR_FPGA_STATUS_FAIL;
 
 			heuristic_add_result(&heuristic, res);
 
@@ -294,7 +341,7 @@ enum STATUSCODE glitch_search_new_offset(logger *lgr, session_info_t *session_in
 
 	} // for
 
-	return ERR_GLITCH_TOO_MANY_ATTEMPTS;
+	return fatal_abort ? ERR_GLITCH_NO_EMMC_COMM : ERR_GLITCH_TOO_MANY_ATTEMPTS;
 }
 
 enum GLITCH_RESULT_TYPE glitch_attempt(logger *lgr, session_info_t *session_info, glitch_cfg_t *glitch_cfg)
@@ -303,16 +350,24 @@ enum GLITCH_RESULT_TYPE glitch_attempt(logger *lgr, session_info_t *session_info
 	// and categorize outcome using eMMC bus monitoring.
 	session_info->glitch_attempt++;
 	fpga_glitch_device(glitch_cfg);
+	if (fpga_has_comm_error())
+		return GLITCH_RESULT_FAIL_FPGA;
+
 	uint8_t mmc_flags;
 	uint8_t glitch_flags;
+	unsigned int polls = 0;
 	do
 	{
 		mmc_flags = fpga_read_mmc_flags();
 		glitch_flags = fpga_read_glitch_flags();
+		if (fpga_has_comm_error() || ++polls >= FPGA_GLITCH_WAIT_MAX_POLLS)
+			return GLITCH_RESULT_FAIL_FPGA;
 	} while (!(mmc_flags & (FPGA_MMC_GLITCH_SUCCESS | FPGA_MMC_GLITCH_TIMEOUT)));
 
 	uint8_t data[512];
 	int datalen = read_glitch_result(data);
+	if (fpga_has_comm_error())
+		return GLITCH_RESULT_FAIL_FPGA;
 
 	if (mmc_flags & FPGA_MMC_GLITCH_SUCCESS)
 	{
@@ -323,22 +378,30 @@ enum GLITCH_RESULT_TYPE glitch_attempt(logger *lgr, session_info_t *session_info
 		// Confirm glitch success by awaiting command over eMMC bus.
 		// This detects false-positives.
 		fpga_enter_cmd_mode();
+		if (fpga_has_comm_error())
+			return GLITCH_RESULT_FAIL_FPGA;
+
 		unsigned int max_flag_reads = 200000; // takes about 1s
 		unsigned int flag_reads;
 		for (flag_reads = 0; flag_reads < max_flag_reads; flag_reads++)
 		{
-			if (fpga_read_mmc_flags() & FPGA_MMC_BUSY_LOADER_DATA_RCVD)
+			uint8_t flags = fpga_read_mmc_flags();
+			if (fpga_has_comm_error())
+				return GLITCH_RESULT_FAIL_FPGA;
+			if (flags & FPGA_MMC_BUSY_LOADER_DATA_RCVD)
 			{
 				// read buffer so flags get cleared
 				fpga_select_active_buffer(FPGA_BUFFER_CMD_DATA);
 				data[0] = 0;
 				fpga_read_buffer(data, 512);
 				fpga_post_recv();
+				if (fpga_has_comm_error())
+					return GLITCH_RESULT_FAIL_FPGA;
 				break;
 			}
 		}
 
-		if (flag_reads > 0)
+		if (flag_reads < max_flag_reads)
 		{
 			session_info->glitch_confirm_us = timer2_get_total();
 			session_info->flag_reads_before_glitch_confirmed = flag_reads;
@@ -348,9 +411,25 @@ enum GLITCH_RESULT_TYPE glitch_attempt(logger *lgr, session_info_t *session_info
 			// Update config in flash
 			config_t cfg;
 			config_load(&cfg);
-			if (config_add_new(&cfg, glitch_cfg) == 0x900D0007)
+			session_info->config_save_failed = 0;
+			session_info->config_save_skipped = 0;
+			enum STATUSCODE add_res = config_add_new(&cfg, glitch_cfg);
+			if (add_res == OK_CONFIG)
 			{
-				lgr->new_config_and_save(glitch_cfg, config_save(&cfg));
+				enum STATUSCODE save_res = config_save(&cfg);
+				g_last_config_save_status = save_res;
+				lgr->new_config_and_save(glitch_cfg, save_res);
+				if (save_res != OK_CONFIG)
+				{
+					session_info->config_save_failed = 1;
+					leds_override(500, &lp_err_firmware);
+				}
+			}
+			else
+			{
+				g_last_config_save_status = add_res;
+				session_info->config_save_skipped = 1;
+				lgr->new_config_and_save(glitch_cfg, add_res);
 			}
 			return GLITCH_RESULT_SUCCESS;
 		}
@@ -380,30 +459,44 @@ enum GLITCH_RESULT_TYPE glitch_attempt(logger *lgr, session_info_t *session_info
 	}
 }
 
-static bool g_payload_flash_attempted = false;
-enum STATUSCODE flash_payload_and_update_config(logger *lgr, session_info_t *session_info)
+static bool g_payload_flash_succeeded = false;
+
+void glitch_reset_session_state()
 {
-	// Prevent doing this multiple times per session. Failure always indicates improper wiring.
-	if (!g_payload_flash_attempted)
+	g_payload_flash_succeeded = false;
+	g_last_config_save_status = OK_CONFIG;
+}
+
+enum STATUSCODE flash_payload_and_update_config(logger *lgr, session_info_t *session_info, bool force_reflash)
+{
+	// Skip duplicate writes in the same session only after a previous write actually succeeded.
+	if (!g_payload_flash_succeeded || force_reflash)
 	{
-		g_payload_flash_attempted = true;
-
-		// Clear flag from config if it was set
-		config_t cfg;
-		config_load(&cfg);
-		if (cfg.reflash)
-		{
-			cfg.reflash = 0;
-			config_save(&cfg);
-		}
-
 		led_pattern_t prev = leds_get_pattern();
-		uint8_t cid[16];
+		uint8_t cid[16] = {0};
 		enum STATUSCODE result = flash_payload(cid, session_info->device_type);
 		lgr->payload_flash_res_and_cid(result, cid);
 
 		if (result == OK_FLASH_SUCCESS)
+		{
 			session_info->payload_flashed = 1;
+
+			// Clear reflash flag only after flashing actually succeeded;
+			// propagate flash write failure instead of hiding a stuck reflash flag.
+			config_t cfg;
+			if (config_load(&cfg) == OK_CONFIG && cfg.reflash)
+			{
+				cfg.reflash = 0;
+				enum STATUSCODE save_res = config_save(&cfg);
+				if (save_res != OK_CONFIG)
+				{
+					leds_set_pattern(&lp_err_firmware);
+					return save_res;
+				}
+			}
+
+			g_payload_flash_succeeded = true;
+		}
 
 		leds_set_pattern(&prev);
 		return result;

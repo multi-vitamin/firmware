@@ -40,27 +40,27 @@ volatile uint32_t led_apply_delay = 0;
 volatile uint32_t led_override_duration = 0;
 volatile uint16_t led_counter = 0;
 
-led_pattern_t lp_glitch_prepare   = {blink, PURPLE};
-led_pattern_t lp_glitch_glitching = {pulse, PURPLE};
-led_pattern_t lp_glitch_done      = {solid, GREEN};
-led_pattern_t lp_train_prepare    = {blink, YELLOW};
-led_pattern_t lp_train_glitching  = {pulse, YELLOW};
-led_pattern_t lp_train_done       = {solid, YELLOW};
-led_pattern_t lp_usb              = {pulse, BLUE};
-led_pattern_t lp_toolbox          = {pulse, GREEN};
-led_pattern_t lp_fw_write         = {blink, RED};
-led_pattern_t lp_fw_read          = {blink, ORANGE};
-led_pattern_t lp_flash_payload    = {blink, ORANGE};
-led_pattern_t lp_err_emmc         = {solid, RED};
-led_pattern_t lp_err_exhausted    = {pulse, RED};
-led_pattern_t lp_err_adc_timeout  = {blink, CYAN};
-led_pattern_t lp_err_adc          = {solid, WHITE};
-led_pattern_t lp_err_fpga         = {solid, CYAN};
-led_pattern_t lp_err_glitch       = {solid, PURPLE};
-led_pattern_t lp_err_firmware     = {solid, ORANGE};
-led_pattern_t lp_err_unknown      = {solid, ORANGE};
-led_pattern_t lp_config_reset     = {solid, BLUE};
-led_pattern_t lp_off              = {solid, 0, 0, 0};
+const led_pattern_t lp_glitch_prepare   = {blink, PURPLE};
+const led_pattern_t lp_glitch_glitching = {pulse, PURPLE};
+const led_pattern_t lp_glitch_done      = {solid, GREEN};
+const led_pattern_t lp_train_prepare    = {blink, YELLOW};
+const led_pattern_t lp_train_glitching  = {pulse, YELLOW};
+const led_pattern_t lp_train_done       = {solid, YELLOW};
+const led_pattern_t lp_usb              = {pulse, BLUE};
+const led_pattern_t lp_toolbox          = {pulse, GREEN};
+const led_pattern_t lp_fw_write         = {blink, RED};
+const led_pattern_t lp_fw_read          = {blink, ORANGE};
+const led_pattern_t lp_flash_payload    = {blink, ORANGE};
+const led_pattern_t lp_err_emmc         = {solid, RED};
+const led_pattern_t lp_err_exhausted    = {pulse, RED};
+const led_pattern_t lp_err_adc_timeout  = {blink, CYAN};
+const led_pattern_t lp_err_adc          = {solid, WHITE};
+const led_pattern_t lp_err_fpga         = {solid, CYAN};
+const led_pattern_t lp_err_glitch       = {solid, PURPLE};
+const led_pattern_t lp_err_firmware     = {solid, ORANGE};
+const led_pattern_t lp_err_unknown      = {solid, ORANGE};
+const led_pattern_t lp_config_reset     = {solid, BLUE};
+const led_pattern_t lp_off              = {solid, 0, 0, 0};
 
 
 void leds_init()
@@ -80,6 +80,8 @@ void leds_init()
 	rcu_periph_clock_enable(RCU_TIMER0);  // blue
 	rcu_periph_clock_enable(RCU_TIMER13); // pulse/blink/delay
 
+	timer_deinit(RED_TIMER);
+	timer_deinit(GREEN_TIMER);
 	timer_deinit(BLUE_TIMER);
 	timer_deinit(PULSE_TIMER);
 
@@ -117,7 +119,7 @@ void leds_init()
 	timer_auto_reload_shadow_enable(GREEN_TIMER);
 
 	timer_channel_output_config(BLUE_TIMER, TIMER_CH_2, &ocpara);
-	timer_channel_output_pulse_value_config(BLUE_TIMER, TIMER_CH_2, 0x10000);
+	timer_channel_output_pulse_value_config(BLUE_TIMER, TIMER_CH_2, 0x4000);
 	timer_channel_output_mode_config(BLUE_TIMER, TIMER_CH_2, TIMER_OC_MODE_PWM0);
 	timer_channel_output_shadow_config(BLUE_TIMER, TIMER_CH_2, TIMER_OC_SHADOW_DISABLE);
 	timer_primary_output_config(BLUE_TIMER, ENABLE);
@@ -164,11 +166,18 @@ static void led_set_blue_color(uint8_t value)
 
 led_pattern_t leds_get_pattern()
 {
-	return led_state;
+	uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	led_pattern_t state = led_state;
+	if (!primask)
+		__enable_irq();
+	return state;
 }
 
-void leds_set_pattern(const led_pattern_t *pattern)
+static void leds_set_pattern_unlocked(const led_pattern_t *pattern)
 {
+	led_apply_delay = 0; // cancel outstanding delayed pattern applications
+
 	// reset blink/pulse counter only when pattern changes
 	if (led_state.type != pattern->type || led_state.red != pattern->red ||
 		led_state.green != pattern->green || led_state.blue != pattern->blue)
@@ -177,34 +186,59 @@ void leds_set_pattern(const led_pattern_t *pattern)
 	}
 
 	led_state = *pattern;
-	led_apply_delay = 0; // cancel outstanding delayed pattern applications
+}
+
+void leds_set_pattern(const led_pattern_t *pattern)
+{
+	uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	leds_set_pattern_unlocked(pattern);
+	if (!primask)
+		__enable_irq();
 }
 
 void leds_set_pattern_delayed(const led_pattern_t *pattern, int delay_ms)
 {
+	uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	led_apply_delay = 0;
 	led_delayed_state = *pattern;
-	led_apply_delay = delay_ms; // cancel outstanding delayed pattern applications
+	led_apply_delay = (delay_ms > 0) ? (uint32_t)delay_ms : 0;
+	if (!primask)
+		__enable_irq();
 }
 
 void leds_override(uint32_t duration_ms, const led_pattern_t *pattern)
 {
+	uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	led_override_duration = 0;
 	led_override_state = *pattern;
 	led_override_duration = duration_ms;
+	if (!primask)
+		__enable_irq();
 }
 
 void leds_off()
 {
+	nvic_irq_disable(TIMER13_IRQn);
+
+	timer_disable(PULSE_TIMER);
+	timer_channel_output_pulse_value_config(RED_TIMER, 0, 0x4000);
+	timer_channel_output_pulse_value_config(GREEN_TIMER, 0, 0x4000);
+	timer_channel_output_pulse_value_config(BLUE_TIMER, 2, 0x4000);
 	timer_disable(BLUE_TIMER);
 	timer_disable(GREEN_TIMER);
 	timer_disable(RED_TIMER);
-	timer_disable(PULSE_TIMER);
+
+	gpio_mode_set(LED_RED_GPIO_PORT, GPIO_MODE_INPUT, GPIO_PUPD_NONE, LED_RED_GPIO_PIN);
+	gpio_mode_set(LED_GREEN_GPIO_PORT, GPIO_MODE_INPUT, GPIO_PUPD_NONE, LED_GREEN_GPIO_PIN);
+	gpio_mode_set(LED_BLUE_GPIO_PORT, GPIO_MODE_INPUT, GPIO_PUPD_NONE, LED_BLUE_GPIO_PIN);
 
 	rcu_periph_clock_disable(RCU_TIMER15); // red
 	rcu_periph_clock_disable(RCU_TIMER16); // green
 	rcu_periph_clock_disable(RCU_TIMER0);  // blue
 	rcu_periph_clock_disable(RCU_TIMER13); // pulse/blink/delay
-
-	nvic_irq_disable(TIMER13_IRQn);
 }
 
 void apply_led_pattern(const led_pattern_t *pattern)
@@ -240,7 +274,7 @@ void TIMER13_IRQHandler()
 		led_apply_delay--;
 		if (!led_apply_delay)
 		{
-			leds_set_pattern(&led_delayed_state);
+			leds_set_pattern_unlocked(&led_delayed_state);
 		}
 	}
 

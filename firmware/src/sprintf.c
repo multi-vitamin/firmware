@@ -15,10 +15,17 @@
  */
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdint.h>
 
-static void printnum(char **p_out_buf, uint32_t value, int base, char fill, int fcnt)
+static void emit_char(char **p_out_buf, char *end, char ch)
+{
+	if (*p_out_buf < end)
+		*((*p_out_buf)++) = ch;
+}
+
+static void printnum(char **p_out_buf, char *end, uint32_t value, int base, char fill, int fcnt)
 {
 	char buf[65];
 	static const char digits[] = "0123456789ABCDEFghijklmnopqrstuvwxyz";
@@ -39,7 +46,7 @@ static void printnum(char **p_out_buf, uint32_t value, int base, char fill, int 
 
 	if (fill != 0)
 	{
-		while (c > 0)
+		while (c > 0 && p > buf)
 		{
 			*--p = fill;
 			c--;
@@ -47,14 +54,17 @@ static void printnum(char **p_out_buf, uint32_t value, int base, char fill, int 
 	}
 
 	for (; *p; p++)
-		*((*p_out_buf)++) = *p;
+		emit_char(p_out_buf, end, *p);
 }
 
-int vsprintf(char *out_buf, const char *fmt, va_list ap)
+int vsnprintf(char *out_buf, size_t max_len, const char *fmt, va_list ap)
 {
-	int fill, fcnt;
+	if (max_len == 0)
+		return 0;
 
+	int fill, fcnt;
 	char *p_out_buf = out_buf;
+	char *end = out_buf + max_len - 1;
 
 	while(*fmt)
 	{
@@ -82,44 +92,51 @@ int vsprintf(char *out_buf, const char *fmt, va_list ap)
 			switch(*fmt)
 			{
 			case 'c':
-				*p_out_buf++ = va_arg(ap, uint32_t);
+				emit_char(&p_out_buf, end, (char)va_arg(ap, uint32_t));
 				break;
 			case 's':
 			{
 				char *s = va_arg(ap, char *);
+				if (!s)
+					s = "(null)";
 				for (; *s; s++)
-					*p_out_buf++ = *s;
+					emit_char(&p_out_buf, end, *s);
 				break;
 			}
 			case 'd':
-				printnum(&p_out_buf, va_arg(ap, uint32_t), 10, fill, fcnt);
+				printnum(&p_out_buf, end, va_arg(ap, uint32_t), 10, fill, fcnt);
 				break;
 			case 'p':
 			case 'P':
 			case 'x':
 			case 'X':
-				printnum(&p_out_buf, va_arg(ap, uint32_t), 16, fill, fcnt);
+				printnum(&p_out_buf, end, va_arg(ap, uint32_t), 16, fill, fcnt);
 				break;
 			case '%':
-				*p_out_buf++ = '%';
+				emit_char(&p_out_buf, end, '%');
 				break;
 			case '\0':
 				goto out;
 			default:
-				*p_out_buf++ = '%';
-				*p_out_buf++ = *fmt;
+				emit_char(&p_out_buf, end, '%');
+				emit_char(&p_out_buf, end, *fmt);
 				break;
 			}
 		}
 		else
-			*p_out_buf++ = *fmt;
+			emit_char(&p_out_buf, end, *fmt);
 		fmt++;
 	}
 
 out:
 	*p_out_buf = '\0';
 
-	return p_out_buf - out_buf;
+	return (int)(p_out_buf - out_buf);
+}
+
+int vsprintf(char *out_buf, const char *fmt, va_list ap)
+{
+	return vsnprintf(out_buf, (size_t)0x7FFFFFFFU, fmt, ap);
 }
 
 int sprintf(char *out_buf, const char *fmt, ...)

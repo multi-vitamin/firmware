@@ -16,12 +16,20 @@
 
 #include <payload.h>
 #include <mmc.h>
+#include <fpga.h>
 #include <string.h>
 #include <leds.h>
 #include <statuscode.h>
 #include "erista_bct.h"
 #include "mariko_bct.h"
 #include "payload.h"
+
+static uint32_t recover_fpga_if_needed(void)
+{
+	if (!fpga_has_comm_error())
+		return OK;
+	return (fpga_reset() == OK_FPGA_RESET) ? OK : ERR_FPGA_STATUS_FAIL;
+}
 
 enum STATUSCODE flash_payload(uint8_t *cid, enum DEVICE_TYPE cpu_type)
 {
@@ -30,6 +38,12 @@ enum STATUSCODE flash_payload(uint8_t *cid, enum DEVICE_TYPE cpu_type)
 	int retry = 6;
 	while (--retry)
 	{
+		if (recover_fpga_if_needed() != OK)
+		{
+			ret = ERR_FPGA_STATUS_FAIL;
+			break;
+		}
+
 		ret = mmc_initialize(cid);
 		if (ret)
 			continue;
@@ -71,7 +85,9 @@ enum STATUSCODE flash_payload(uint8_t *cid, enum DEVICE_TYPE cpu_type)
 			return OK_FLASH_SUCCESS;
 	}
 
-	if (ret && ret != OK_FLASH_SUCCESS)
+	if (ret == ERR_FPGA_STATUS_FAIL)
+		leds_set_pattern(&lp_err_fpga);
+	else if (ret && ret != OK_FLASH_SUCCESS)
 		leds_set_pattern(&lp_err_emmc);
 
 	return ret;
@@ -84,6 +100,12 @@ enum STATUSCODE erase_payload()
 	int retry = 6;
 	while (--retry)
 	{
+		if (recover_fpga_if_needed() != OK)
+		{
+			ret = ERR_FPGA_STATUS_FAIL;
+			break;
+		}
+
 		ret = mmc_initialize(0);
 		if (!ret)
 		{
@@ -93,7 +115,7 @@ enum STATUSCODE erase_payload()
 				ret = mmc_copy(0x20, 0x60, 0x2800);
 				if (!ret)
 				{
-					ret = mmc_erase(0x1F80, 0x4000);
+					ret = mmc_erase(0x1F80, (sizeof(payload) + 511U) & ~511U);
 					if (!ret)
 						return OK_FLASH_SUCCESS;
 				}
@@ -101,7 +123,9 @@ enum STATUSCODE erase_payload()
 		}
 	}
 
-	if (ret && ret != OK_FLASH_SUCCESS)
+	if (ret == ERR_FPGA_STATUS_FAIL)
+		leds_set_pattern(&lp_err_fpga);
+	else if (ret && ret != OK_FLASH_SUCCESS)
 		leds_set_pattern(&lp_err_emmc);
 
 	return ret;

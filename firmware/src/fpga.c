@@ -21,9 +21,19 @@
 #include <statuscode.h>
 #include <string.h>
 
-int fpga_sync_failed = 1;
+#define FPGA_SPI_TIMEOUT 100000U
 
-int payload_not_yet_flashed = 1;
+static int fpga_comm_error = 0;
+
+int fpga_has_comm_error()
+{
+	return fpga_comm_error;
+}
+
+void fpga_clear_comm_error()
+{
+	fpga_comm_error = 0;
+}
 
 void fpga_init_spi(int prescale)
 {
@@ -43,6 +53,7 @@ void fpga_init_spi(int prescale)
 
 void fpga_init()
 {
+	fpga_comm_error = 0;
 	fpga_init_spi(SPI_PSC_2);
 	gpio_bit_reset(FPGA_PWR_EN_PORT, FPGA_PWR_EN_PIN);
 	gpio_output_options_set(FPGA_PWR_EN_PORT, GPIO_OTYPE_PP, GPIO_OSPEED_50MHZ, FPGA_PWR_EN_PIN);
@@ -67,8 +78,15 @@ void fpga_init()
 
 void gpioa_set_pin4()
 {
+	uint32_t timeout = FPGA_SPI_TIMEOUT;
 	while (SPI_STAT(SPI0) & SPI_STAT_TRANS)
-		;
+	{
+		if (--timeout == 0)
+		{
+			fpga_comm_error = 1;
+			break;
+		}
+	}
 	gpio_bit_set(FPGA_CS_GPIO_PORT, FPGA_CS_GPIO_PIN);
 }
 
@@ -79,14 +97,15 @@ void gpioa_clear_pin4()
 
 uint32_t fpga_reset()
 {
-	fpga_init_spi(8);
+	fpga_comm_error = 0;
+	fpga_init_spi(SPI_PSC_4);
 
 	gpio_bit_reset(FPGA_PWR_EN_PORT, FPGA_PWR_EN_PIN);
 	gpioa_set_pin4();
 	delay_us(300);
 	gpio_bit_set(FPGA_PWR_EN_PORT, FPGA_PWR_EN_PIN);
 	delay_ms(50);
-	if (!gpio_input_bit_get(FPGA_STATUS_PORT, FPGA_STATUS_PIN))
+	if (fpga_comm_error || !gpio_input_bit_get(FPGA_STATUS_PORT, FPGA_STATUS_PIN))
 		return ERR_FPGA_STATUS_FAIL;
 
 	return OK_FPGA_RESET;
@@ -99,24 +118,60 @@ void fpga_power_off()
 
 void spi0_send(uint8_t *buf, int len)
 {
+	if (fpga_comm_error)
+		return;
 	for (int i = 0; i < len; i++)
 	{
+		uint32_t timeout = FPGA_SPI_TIMEOUT;
 		spi_i2s_data_transmit(SPI0, buf[i]);
-		while ((SPI_STAT(SPI0) & (SPI_STAT_TBE | SPI_STAT_RBNE)) != (SPI_STAT_TBE | SPI_STAT_RBNE));
+		while ((SPI_STAT(SPI0) & (SPI_STAT_TBE | SPI_STAT_RBNE)) != (SPI_STAT_TBE | SPI_STAT_RBNE))
+		{
+			if (--timeout == 0)
+			{
+				fpga_comm_error = 1;
+				return;
+			}
+		}
 		spi_i2s_data_receive(SPI0);
 	}
-	while ((SPI_STAT(SPI0) & (SPI_STAT_TRANS | SPI_STAT_TBE | SPI_STAT_RBNE)) != SPI_STAT_TBE);
+	uint32_t timeout = FPGA_SPI_TIMEOUT;
+	while ((SPI_STAT(SPI0) & (SPI_STAT_TRANS | SPI_STAT_TBE | SPI_STAT_RBNE)) != SPI_STAT_TBE)
+	{
+		if (--timeout == 0)
+		{
+			fpga_comm_error = 1;
+			return;
+		}
+	}
 }
 
 void spi0_spi_transfer_buffer(uint8_t *buf, int len)
 {
+	if (fpga_comm_error)
+		return;
 	for (int i = 0; i < len; i++)
 	{
+		uint32_t timeout = FPGA_SPI_TIMEOUT;
 		spi_i2s_data_transmit(SPI0, buf[i]);
-		while ((SPI_STAT(SPI0) & (SPI_STAT_TBE | SPI_STAT_RBNE)) != (SPI_STAT_TBE | SPI_STAT_RBNE));
+		while ((SPI_STAT(SPI0) & (SPI_STAT_TBE | SPI_STAT_RBNE)) != (SPI_STAT_TBE | SPI_STAT_RBNE))
+		{
+			if (--timeout == 0)
+			{
+				fpga_comm_error = 1;
+				return;
+			}
+		}
 		buf[i] = spi_i2s_data_receive(SPI0);
 	}
-	while ((SPI_STAT(SPI0) & (SPI_STAT_TRANS | SPI_STAT_TBE | SPI_STAT_RBNE)) != SPI_STAT_TBE);
+	uint32_t timeout = FPGA_SPI_TIMEOUT;
+	while ((SPI_STAT(SPI0) & (SPI_STAT_TRANS | SPI_STAT_TBE | SPI_STAT_RBNE)) != SPI_STAT_TBE)
+	{
+		if (--timeout == 0)
+		{
+			fpga_comm_error = 1;
+			return;
+		}
+	}
 }
 
 void transfer_spi0_24_byte(uint8_t subcmd, uint8_t value)
@@ -148,13 +203,11 @@ void transfer_spi0_24_word(uint8_t subcmd, uint16_t value)
 
 uint8_t transfer_spi0_26_byte(uint8_t subcmd)
 {
-	uint8_t buf[3];
-	buf[0] = 0x26;
-	buf[1] = subcmd;
+	uint8_t buf[3] = {0x26, subcmd, 0};
 	gpioa_clear_pin4();
 	spi0_spi_transfer_buffer(buf, sizeof(buf));
 	gpioa_set_pin4();
-	return buf[2];
+	return fpga_comm_error ? 0 : buf[2];
 }
 
 void transfer_spi0_24_6(uint8_t value)
@@ -206,13 +259,13 @@ uint8_t fpga_read_mmc_flags()
 
 uint32_t fpga_read_type()
 {
-	uint8_t buf[5];
-	buf[0] = 0xEE;
+	uint8_t buf[5] = {0xEE, 0, 0, 0, 0};
 	gpioa_clear_pin4();
 	spi0_spi_transfer_buffer(buf, sizeof(buf));
 	gpioa_set_pin4();
-	uint32_t res;
-	memcpy(&res, buf + 1, sizeof(uint32_t));
+	uint32_t res = 0;
+	if (!fpga_comm_error)
+		memcpy(&res, buf + 1, sizeof(uint32_t));
 	return res;
 }
 
@@ -248,9 +301,10 @@ void fpga_enter_cmd_mode()
 	transfer_spi0_24_6(1);
 }
 
-void fpga_pre_recv()
+int fpga_pre_recv()
 {
-	while (!(fpga_read_mmc_flags() & FPGA_MMC_BUSY_LOADER_DATA_RCVD));
+	while (!fpga_comm_error && !(fpga_read_mmc_flags() & FPGA_MMC_BUSY_LOADER_DATA_RCVD));
+	return fpga_comm_error ? -1 : 0;
 }
 
 void fpga_post_recv()

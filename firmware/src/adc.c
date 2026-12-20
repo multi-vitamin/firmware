@@ -20,8 +20,42 @@
 #include <delay.h>
 #include <statuscode.h>
 
-void adc_init(uint32_t gpio_periph, uint32_t pin, uint8_t channel)
+#define ADC_EOC_TIMEOUT 100000U
+#define ADC_CAL_TIMEOUT 100000U
+
+static int g_adc_init_error = 0;
+static int g_adc_last_error = 0;
+
+int adc_get_last_error(void)
 {
+	return g_adc_last_error;
+}
+
+static int adc_calibration_enable_checked(void)
+{
+	uint32_t timeout = ADC_CAL_TIMEOUT;
+	ADC_CTL1 |= (uint32_t)ADC_CTL1_RSTCLB;
+	while (ADC_CTL1 & ADC_CTL1_RSTCLB)
+	{
+		if (--timeout == 0)
+			return ERR_ADC_WAIT_TIMEOUT;
+	}
+
+	timeout = ADC_CAL_TIMEOUT;
+	ADC_CTL1 |= (uint32_t)ADC_CTL1_CLB;
+	while (ADC_CTL1 & ADC_CTL1_CLB)
+	{
+		if (--timeout == 0)
+			return ERR_ADC_WAIT_TIMEOUT;
+	}
+
+	return 0;
+}
+
+int adc_init(uint32_t gpio_periph, uint32_t pin, uint8_t channel)
+{
+	g_adc_init_error = 0;
+	g_adc_last_error = 0;
 	adc_deinit();
 	rcu_adc_clock_config(RCU_ADCCK_APB2_DIV6);
 	rcu_periph_clock_enable(RCU_ADC);
@@ -37,37 +71,75 @@ void adc_init(uint32_t gpio_periph, uint32_t pin, uint8_t channel)
 	adc_special_function_config(0x400, 0);
 	adc_software_trigger_enable(1);
 	adc_enable();
-	adc_calibration_enable();
+	delay_us(10);
+	g_adc_init_error = adc_calibration_enable_checked();
+	g_adc_last_error = g_adc_init_error;
+	return g_adc_init_error;
+}
+
+int adc_wait_eoc_read_checked(uint16_t *value_out)
+{
+	if (g_adc_init_error)
+	{
+		g_adc_last_error = g_adc_init_error;
+		if (value_out)
+			*value_out = 0;
+		return g_adc_init_error;
+	}
+
+	ADC_CTL1 |= (uint32_t)ADC_CTL1_ADCON;
+
+	uint32_t timeout = ADC_EOC_TIMEOUT;
+	while (!(ADC_STAT & ADC_STAT_EOC))
+	{
+		if (--timeout == 0)
+		{
+			g_adc_last_error = ERR_ADC_WAIT_TIMEOUT;
+			if (value_out)
+				*value_out = 0;
+			return ERR_ADC_WAIT_TIMEOUT;
+		}
+	}
+
+	g_adc_last_error = 0;
+	uint16_t val = adc_regular_data_read();
+	if (value_out)
+		*value_out = val;
+	return 0;
 }
 
 uint16_t adc_wait_eoc_read()
 {
-	ADC_CTL1 |= (uint32_t)ADC_CTL1_ADCON;
-
-	while (!(ADC_STAT & ADC_STAT_EOC));
-
-	return adc_regular_data_read();
+	uint16_t val = 0;
+	(void)adc_wait_eoc_read_checked(&val);
+	return val;
 }
 
 int init_device_specific_adc(enum DEVICE_TYPE dt, struct adc_param *pap)
 {
 	if (dt == DEVICE_TYPE_ERISTA)
 	{
-		adc_init(GPIOB, GPIO_PIN_0, 8);
+		int ret = adc_init(GPIOB, GPIO_PIN_0, 8);
+		if (ret)
+			return ret;
 		pap->poweron_threshold = 1200;
 		pap->glitch_threshold = 1376;
 		return 0;
 	}
 	if (dt == DEVICE_TYPE_MARIKO)
 	{
-		adc_init(GPIOB, GPIO_PIN_1, 9);
+		int ret = adc_init(GPIOB, GPIO_PIN_1, 9);
+		if (ret)
+			return ret;
 		pap->poweron_threshold = 1024;
 		pap->glitch_threshold = 1296;
 		return 0;
 	}
 	if (dt == DEVICE_TYPE_LITE)
 	{
-		adc_init(GPIOA, GPIO_PIN_2, 2);
+		int ret = adc_init(GPIOA, GPIO_PIN_2, 2);
+		if (ret)
+			return ret;
 		pap->poweron_threshold = 1024;
 		pap->glitch_threshold = 1270;
 		return 0;
@@ -78,14 +150,35 @@ int init_device_specific_adc(enum DEVICE_TYPE dt, struct adc_param *pap)
 int adc_wait_for_min_value(logger *lgr, unsigned int min_adc_value, uint16_t *adc_read_out)
 {
 	fpga_reset_device(0);
-	uint16_t first_adc_read = adc_wait_eoc_read();
+	if (fpga_has_comm_error())
+	{
+		if (adc_read_out)
+			*adc_read_out = 0;
+		return ERR_FPGA_STATUS_FAIL;
+	}
+
+	uint16_t first_adc_read = 0;
+	int ret = adc_wait_eoc_read_checked(&first_adc_read);
+	if (ret)
+	{
+		if (adc_read_out)
+			*adc_read_out = 0;
+		lgr->adc(0x20000000);
+		return ret;
+	}
 	lgr->adc(first_adc_read | 0x30000000);
 	int retry = 0;
 	while (1)
 	{
-		uint16_t adc_read = adc_wait_eoc_read();
+		uint16_t adc_read = 0;
+		ret = adc_wait_eoc_read_checked(&adc_read);
 		if (adc_read_out)
 			*adc_read_out = adc_read;
+		if (ret)
+		{
+			lgr->adc(adc_read | 0x20000000);
+			return ret;
+		}
 		if (adc_read >= min_adc_value)
 		{
 			lgr->adc(adc_read | 0x10000000);
