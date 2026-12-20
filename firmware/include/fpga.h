@@ -19,8 +19,8 @@
 
 #include <stdint.h>
 
-extern int fpga_sync_failed;
-extern int payload_not_yet_flashed;
+int fpga_has_comm_error();
+void fpga_clear_comm_error();
 
 void fpga_init();
 uint32_t fpga_reset();
@@ -62,7 +62,7 @@ void fpga_read_buffer(uint8_t *buffer, uint32_t size);
 void fpga_write_buffer(uint8_t *buffer, uint32_t size);
 
 void fpga_enter_cmd_mode();
-void fpga_pre_recv();
+int fpga_pre_recv();
 void fpga_post_recv();
 void fpga_post_send();
 

@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+void systick_irq_config(void);
+void systick_irq_disable(void);
 void timer_global_init();
 void timer2_init();
 uint32_t timer_global_get_us();

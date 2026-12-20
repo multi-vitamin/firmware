@@ -38,7 +38,10 @@ typedef struct
 
 	uint8_t was_the_device_reset : 1;
 	uint8_t payload_flashed : 1;
-	uint8_t reserved : 6;
+	uint8_t config_save_failed : 1;
+	uint8_t train_save_had_error : 1;
+	uint8_t config_save_skipped : 1;
+	uint8_t reserved : 3;
 
 	enum DEVICE_TYPE device_type;
 	enum BOARD_ID board_id;

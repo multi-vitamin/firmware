@@ -33,6 +33,7 @@ typedef struct
 	uint8_t *data;
 	uint32_t datalen;
 	uint8_t cmd;
+	uint8_t last_host_cmd;
 } mmc_sniff_parser_ctx;
 
 void mmc_sniff_parser_init(mmc_sniff_parser_ctx *ctx, uint8_t *data, int datalen);

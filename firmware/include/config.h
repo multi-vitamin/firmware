@@ -38,8 +38,17 @@ typedef struct
 	uint8_t reflash;
 } config_t;
 
+enum CONFIG_LOAD_SOURCE
+{
+	CONFIG_SRC_NONE = 0,
+	CONFIG_SRC_V2,
+	CONFIG_SRC_LEGACY_VALID,
+	CONFIG_SRC_LEGACY_CORRUPT
+};
+
 void config_clear(config_t *cfg);
 enum STATUSCODE config_load(config_t *cfg);
+enum CONFIG_LOAD_SOURCE config_get_last_load_source(void);
 enum STATUSCODE config_add_new(config_t *cfg, glitch_cfg_t *new_cfg);
 enum STATUSCODE config_save(config_t *cfg);
 enum STATUSCODE config_reset();

@@ -21,8 +21,10 @@
 #include <device.h>
 #include <logger.h>
 
-void adc_init(uint32_t gpio_periph, uint32_t pin, uint8_t channel);
+int adc_init(uint32_t gpio_periph, uint32_t pin, uint8_t channel);
+int adc_get_last_error(void);
 
+int adc_wait_eoc_read_checked(uint16_t *value_out);
 uint16_t adc_wait_eoc_read();
 
 struct adc_param

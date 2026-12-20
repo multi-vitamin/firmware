@@ -18,7 +18,9 @@
 #define __SPRINTF_H__
 
 #include <stdarg.h>
+#include <stddef.h>
 
+int vsnprintf(char *out_buf, size_t max_len, const char *fmt, va_list ap);
 int vsprintf(char *out_buf, const char *fmt, va_list ap);
 int sprintf(char *out_buf, const char *fmt, ...);
 

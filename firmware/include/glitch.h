@@ -28,8 +28,11 @@ enum GLITCH_RESULT_TYPE
 	GLITCH_RESULT_FAIL_TIMEOUT,
 	GLITCH_RESULT_FAILED_MMC,
 	GLITCH_RESULT_SUCCESS,
+	GLITCH_RESULT_FAIL_FPGA,
 };
 
+void glitch_reset_session_state();
+enum STATUSCODE glitch_get_last_config_save_status(void);
 enum STATUSCODE glitch(logger *lgr, session_info_t *session_info, bool is_training);
 
 #endif

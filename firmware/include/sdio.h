@@ -49,6 +49,6 @@ typedef struct
 	};
 } __attribute__((packed)) sdio_resp_t;
 
-void sdio_handler();
+enum STATUSCODE sdio_handler();
 
 #endif

@@ -49,28 +49,28 @@ void leds_override(uint32_t duration_ms, const led_pattern_t *pattern);
 // Turn leds fully off. Requires another call to leds_init() before they can be used again.
 void leds_off();
 
-extern led_pattern_t lp_train_prepare;
-extern led_pattern_t lp_train_glitching;
-extern led_pattern_t lp_train_done;
+extern const led_pattern_t lp_train_prepare;
+extern const led_pattern_t lp_train_glitching;
+extern const led_pattern_t lp_train_done;
 
-extern led_pattern_t lp_glitch_prepare;
-extern led_pattern_t lp_glitch_glitching;
-extern led_pattern_t lp_glitch_done;
-extern led_pattern_t lp_flash_payload;
+extern const led_pattern_t lp_glitch_prepare;
+extern const led_pattern_t lp_glitch_glitching;
+extern const led_pattern_t lp_glitch_done;
+extern const led_pattern_t lp_flash_payload;
 
-extern led_pattern_t lp_usb;
-extern led_pattern_t lp_toolbox;
-extern led_pattern_t lp_fw_write;
-extern led_pattern_t lp_fw_read;
+extern const led_pattern_t lp_usb;
+extern const led_pattern_t lp_toolbox;
+extern const led_pattern_t lp_fw_write;
+extern const led_pattern_t lp_fw_read;
 
-extern led_pattern_t lp_err_emmc;
-extern led_pattern_t lp_err_exhausted;
-extern led_pattern_t lp_err_adc;
-extern led_pattern_t lp_err_fpga;
-extern led_pattern_t lp_err_glitch;
-extern led_pattern_t lp_err_firmware;
-extern led_pattern_t lp_err_unknown;
-extern led_pattern_t lp_config_reset;
-extern led_pattern_t lp_off;
+extern const led_pattern_t lp_err_emmc;
+extern const led_pattern_t lp_err_exhausted;
+extern const led_pattern_t lp_err_adc;
+extern const led_pattern_t lp_err_fpga;
+extern const led_pattern_t lp_err_glitch;
+extern const led_pattern_t lp_err_firmware;
+extern const led_pattern_t lp_err_unknown;
+extern const led_pattern_t lp_config_reset;
+extern const led_pattern_t lp_off;
 
 #endif
